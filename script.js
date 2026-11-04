@@ -7,9 +7,9 @@ const EMPLOYEE_TOKEN_COOKIE = "warehouseEmployeeToken";
 const EMPLOYEE_TOKEN_EXPIRY_COOKIE = "warehouseEmployeeTokenExpiry";
 const EMPLOYEE_LOGIN_DB = "warehouse-employee-login";
 const EMPLOYEE_LOGIN_STORE = "tokens";
-const APP_VERSION = "20260901-employee-remark-initials";
+const APP_VERSION = "20261104-supabase-turso";
 const APP_VERSION_CHECK_MS = 15000;
-const API_BASE = "https://warehouse-attendance-management.eason5919-hub.workers.dev";
+const API_BASE = "https://jjpbbxdyjhtvgnscwwjk.supabase.co/functions/v1/warehouse-attendance";
 const WAREHOUSE = {
   name: "Main Warehouse",
   lat: 2.9989616,

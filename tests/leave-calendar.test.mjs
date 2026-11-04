@@ -94,9 +94,10 @@ test("employee month dashboard can show current and previous month only", async 
 
   assert.match(script, /let selectedEmployeeMonthKey = employeeMonthKey\(malaysiaToday\(\)\)/);
   assert.match(indexHtml, /style\.css\?v=20260901-employee-remark-initials/);
-  assert.match(indexHtml, /script\.js\?v=20260901-employee-remark-initials/);
-  assert.equal(JSON.parse(appVersion).version, "20260901-employee-remark-initials");
-  assert.match(script, /const APP_VERSION = "20260901-employee-remark-initials"/);
+  const { version } = JSON.parse(appVersion);
+  assert.ok(version);
+  assert.ok(indexHtml.includes(`script.js?v=${version}"`));
+  assert.ok(script.includes(`const APP_VERSION = "${version}"`));
   assert.match(indexHtml, /unpkg\.com\/jsqr@1\.4\.0\/dist\/jsQR\.js/);
   assert.match(script, /deviceFingerprint: getRegistrationDeviceFingerprint\(code\)/);
   assert.match(script, /String\(employeeCode \|\| ""\)\.trim\(\)\.toUpperCase\(\) !== "N006"/);
