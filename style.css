@@ -303,6 +303,13 @@ h3 {
   width: 100%;
 }
 
+.attendance-action {
+  width: auto;
+  min-height: 34px;
+  margin-top: 8px;
+  padding: 5px 26px 5px 10px;
+}
+
 .clock-primary {
   width: 100%;
   min-height: 48px;

@@ -86,18 +86,27 @@ test("employee month dashboard stays Sunday to Saturday and filters history by s
 });
 
 test("employee month dashboard can show current and previous month only", async () => {
-  const [script, indexHtml, appVersion] = await Promise.all([
+  const [script, indexHtml, n006Html, appVersion] = await Promise.all([
     readFile(new URL("../script.js", import.meta.url), "utf8"),
     readFile(new URL("../index.html", import.meta.url), "utf8"),
+    readFile(new URL("../n006.html", import.meta.url), "utf8"),
     readFile(new URL("../app-version.json", import.meta.url), "utf8"),
   ]);
 
   assert.match(script, /let selectedEmployeeMonthKey = employeeMonthKey\(malaysiaToday\(\)\)/);
-  assert.match(indexHtml, /style\.css\?v=20260901-employee-remark-initials/);
   const { version } = JSON.parse(appVersion);
   assert.ok(version);
-  assert.ok(indexHtml.includes(`script.js?v=${version}"`));
+  for (const html of [indexHtml, n006Html]) {
+    assert.ok(html.includes(`script.js?v=${version}"`));
+    assert.ok(html.includes(`style.css?v=${version}"`));
+  }
   assert.ok(script.includes(`const APP_VERSION = "${version}"`));
+  assert.match(script, /const APP_VERSION_CHECK_MS = 15000/);
+  assert.match(script, /setInterval\(refreshEmployeeAppVersion, APP_VERSION_CHECK_MS\)/);
+  for (const event of ["online", "pageshow", "resume"]) {
+    assert.ok(script.includes(`addEventListener("${event}", refreshEmployeeAppVersion)`));
+  }
+  assert.match(script, /nextUrl\.searchParams\.get\("appVersion"\) === latest\.version/);
   assert.match(indexHtml, /unpkg\.com\/jsqr@1\.4\.0\/dist\/jsQR\.js/);
   assert.match(script, /deviceFingerprint: getRegistrationDeviceFingerprint\(code\)/);
   assert.match(script, /String\(employeeCode \|\| ""\)\.trim\(\)\.toUpperCase\(\) !== "N006"/);
@@ -227,7 +236,20 @@ test("employee QR scanner trims reads and scans multiple frame areas", async () 
   assert.match(script, /scannedQr\.toUpperCase\(\) === MANUAL_QR_CODE/);
 });
 
-test("employee leave requests use one date-range calendar and show five cards before view more", async () => {
+test("employee attendance offers only clock in and out and sends the selection to the scanner", async () => {
+  const script = await readFile(new URL("../script.js", import.meta.url), "utf8");
+  const dropdown = script.match(/<select [^>]*data-attendance-action>([\s\S]*?)<\/select>/)[1];
+  assert.deepEqual([...dropdown.matchAll(/<option value="([^"]+)"[^>]*>([^<]+)<\/option>/g)]
+    .map((match) => match.slice(1)), [["in", "Clock In"], ["out", "Clock Out"]]);
+  assert.match(script, /openRecord \? "out" : "in"/);
+  assert.match(script, /button\.dataset\.clock = action/);
+  assert.match(script, /openQrScanner\(button\.dataset\.clock\)/);
+  const css = await readFile(new URL("../style.css", import.meta.url), "utf8");
+  assert.match(css, /\.clock-primary\.in\s*\{\s*background: #18a67a/);
+  assert.match(css, /\.clock-primary\.out\s*\{\s*background: #ef2f32/);
+});
+
+test("employee leave requests use independent date pickers and show five cards before view more", async () => {
   const script = await readFile(new URL("../script.js", import.meta.url), "utf8");
   const css = await readFile(new URL("../style.css", import.meta.url), "utf8");
 
@@ -235,9 +257,10 @@ test("employee leave requests use one date-range calendar and show five cards be
   assert.match(script, /name="endDate"/);
   assert.match(script, /name="reason" rows="3" required/);
   assert.doesNotMatch(script, /name="reason" rows="3" placeholder="Optional"/);
-  assert.match(script, /Date range/);
-  assert.match(script, /formatLeaveRangeDisplay/);
-  assert.match(script, /calendar\.dataset\.rangeStep = "end"/);
+  assert.match(script, /data-open-leave-calendar="startDate" aria-label="Start Date \(From\)"/);
+  assert.match(script, /data-open-leave-calendar="endDate" aria-label="End Date \(To\)"/);
+  assert.match(script, /activeInput === endInput && selectedDate < startInput\.value/);
+  assert.match(script, /if \(startInput\.value > endInput\.value\) endInput\.value = startInput\.value/);
   assert.match(script, /function leaveDatesInRange/);
   assert.match(script, /Sundays are skipped\./);
   assert.match(script, /Saturday in this range will be submitted as half day\./);

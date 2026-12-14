@@ -7,7 +7,7 @@ const EMPLOYEE_TOKEN_COOKIE = "warehouseEmployeeToken";
 const EMPLOYEE_TOKEN_EXPIRY_COOKIE = "warehouseEmployeeTokenExpiry";
 const EMPLOYEE_LOGIN_DB = "warehouse-employee-login";
 const EMPLOYEE_LOGIN_STORE = "tokens";
-const APP_VERSION = "20261104-supabase-turso";
+const APP_VERSION = "20261214-clock-leave";
 const APP_VERSION_CHECK_MS = 15000;
 const API_BASE = "https://jjpbbxdyjhtvgnscwwjk.supabase.co/functions/v1/warehouse-attendance";
 const WAREHOUSE = {
@@ -54,6 +54,7 @@ let selectedAdminAttendanceDate = malaysiaDateKey(new Date());
 let showAllEmployeeCorrections = false;
 let showAllEmployeeLeaveRequests = false;
 let optimisticLeaveSubmitInFlight = false;
+let versionCheckInFlight = false;
 
 window.addEventListener("hashchange", () => {
   if (window.location.hash.toLowerCase() === "#admin") {
@@ -182,6 +183,13 @@ function shell(content, subtitle) {
   `;
 }
 
+function clockHint(action, openRecord) {
+  if (action === "in") return "Scan the warehouse QR to clock in.";
+  return openRecord
+    ? `Clocked in at ${openRecord.liveClockIn || openRecord.clockIn}. Scan the QR again to clock out.`
+    : "Scan the warehouse QR to clock out.";
+}
+
 function employeeScreen() {
   const employee = employeeById(state.currentUser.employeeId);
   const records = state.attendance;
@@ -209,11 +217,7 @@ function employeeScreen() {
   const monthLabel = currentMonthDate.toLocaleDateString("en-MY", { timeZone: "UTC", month: "long", year: "numeric" });
   const historyRecords = records.filter((row) => row.date === historyDate).sort(compareAttendanceLatest);
   const openRecord = currentOpenRecord(records);
-  const clockAction = openRecord ? "out" : "in";
-  const clockLabel = openRecord ? "Clock out" : "Clock in";
-  const clockHint = openRecord
-    ? `Clocked in at ${escapeHtml(openRecord.liveClockIn || openRecord.clockIn)}. Scan the QR again to clock out.`
-    : "Scan the warehouse QR to clock in.";
+  const clockAction = pendingScanAction || (openRecord ? "out" : "in");
   const stats = {
     present: formatDayCount(calculatePresentDays(monthRecords, visibleCorrections)),
     short: formatMetricDuration(monthRecords.reduce((total, row) => total + employeeHistoryShortMinutes(row, attendanceDisplayTimes(row, visibleCorrections), leaveRequests), 0)),
@@ -227,11 +231,15 @@ function employeeScreen() {
         <div class="heading"><div><p class="eyebrow">Official phone</p><h3>${escapeHtml(employee.name)}</h3></div><span class="badge">${employee.code}</span></div>
         <div class="scanner idle" id="scanner">
           <div class="qr-large">${"<i></i>".repeat(9)}</div>
-          <p id="gps-message">${clockHint}</p>
+          <p id="gps-message">${escapeHtml(clockHint(clockAction, openRecord))}</p>
         </div>
         <div class="clock-actions single">
-          <button class="clock-primary ${openRecord ? "out" : "in"}" data-clock="${clockAction}">${clockLabel}</button>
+          <button class="clock-primary ${clockAction}" data-clock="${clockAction}">${clockAction === "in" ? "CLOCK IN" : "CLOCK OUT"}</button>
         </div>
+        <select class="attendance-action" aria-label="Attendance action" data-attendance-action>
+          <option value="in"${clockAction === "in" ? " selected" : ""}>Clock In</option>
+          <option value="out"${clockAction === "out" ? " selected" : ""}>Clock Out</option>
+        </select>
       </section>
       <section class="employee-metrics">
         ${metrics([
@@ -439,18 +447,31 @@ function employeeLiveRevision() {
 }
 
 async function refreshEmployeeAppVersion() {
+  if (versionCheckInFlight) return;
+  versionCheckInFlight = true;
   try {
     const versionUrl = new URL("app-version.json", window.location.href);
     versionUrl.searchParams.set("refresh", Date.now());
     const response = await fetch(versionUrl, { cache: "no-store" });
     if (!response.ok) return;
     const latest = await response.json();
-    if (!latest.version || latest.version === APP_VERSION) return;
+    if (typeof latest.version !== "string" || !latest.version || latest.version === APP_VERSION) return;
     const nextUrl = new URL(window.location.href);
-    nextUrl.searchParams.set("appVersion", latest.version);
+    if (nextUrl.searchParams.get("appVersion") === latest.version) {
+      // If Pages served stale HTML, retry once when the updated entry page is available.
+      if (nextUrl.searchParams.has("appRetry")) return;
+      nextUrl.searchParams.set("appRetry", Date.now());
+      const entry = await fetch(nextUrl, { cache: "no-store" });
+      if (!entry.ok || !(await entry.text()).includes(`script.js?v=${latest.version}"`)) return;
+    } else {
+      nextUrl.searchParams.set("appVersion", latest.version);
+      nextUrl.searchParams.delete("appRetry");
+    }
     window.location.replace(nextUrl.href);
   } catch {
     // The live data refresh continues if the static version check is unavailable.
+  } finally {
+    versionCheckInFlight = false;
   }
 }
 
@@ -633,6 +654,19 @@ function mapLiveReportRemark(row) {
 
 function bindEmployee() {
   bindShell();
+  document.querySelector("[data-attendance-action]").addEventListener("change", (event) => {
+    const action = event.target.value;
+    const button = document.querySelector("#clock [data-clock]");
+    const message = document.querySelector("#gps-message");
+    const openRecord = currentOpenRecord(state.attendance);
+    if (message.textContent === clockHint(button.dataset.clock, openRecord)) {
+      message.textContent = clockHint(action, openRecord);
+    }
+    button.dataset.clock = action;
+    button.classList.toggle("in", action === "in");
+    button.classList.toggle("out", action === "out");
+    button.textContent = action === "in" ? "CLOCK IN" : "CLOCK OUT";
+  });
   document.querySelectorAll("[data-clock]").forEach((button) => {
     button.addEventListener("click", () => openQrScanner(button.dataset.clock));
   });
@@ -1530,12 +1564,12 @@ function leaveRequestCard(request) {
 function leaveRangeField(value) {
   return `
     <div class="field leave-date-field" data-leave-date-field>
-      <span>Date range</span>
       <input name="startDate" type="hidden" value="${value}" required />
       <input name="endDate" type="hidden" value="${value}" required />
-      <button class="date-picker-button" type="button" data-open-leave-calendar>
-        <span data-selected-leave-date>${formatLeaveRangeDisplay(value, value)}</span>
-      </button>
+      <span>Start Date (From)</span>
+      <button class="date-picker-button" type="button" data-open-leave-calendar="startDate" aria-label="Start Date (From)">${formatLeaveDateDisplay(value)}</button>
+      <span>End Date (To)</span>
+      <button class="date-picker-button" type="button" data-open-leave-calendar="endDate" aria-label="End Date (To)">${formatLeaveDateDisplay(value)}</button>
       <div class="leave-calendar" data-leave-calendar hidden></div>
     </div>
   `;
@@ -1602,22 +1636,26 @@ function setupLeaveCalendar(form) {
   const field = form.querySelector("[data-leave-date-field]");
   const startInput = form.querySelector('input[name="startDate"]');
   const endInput = form.querySelector('input[name="endDate"]');
-  const button = field?.querySelector("[data-open-leave-calendar]");
-  const label = field?.querySelector("[data-selected-leave-date]");
-  const calendar = field?.querySelector("[data-leave-calendar]");
-  if (!field || !startInput || !endInput || !button || !label || !calendar) return;
+  const buttons = field.querySelectorAll("[data-open-leave-calendar]");
+  const calendar = field.querySelector("[data-leave-calendar]");
+  let activeInput;
 
-  const refresh = () => {
-    label.textContent = formatLeaveRangeDisplay(startInput.value, endInput.value);
-    calendar.innerHTML = leaveCalendarMarkup(startInput.value, calendar.dataset.month || startInput.value, endInput.value);
-    updateLeaveDurationRule(form);
+  const showMonth = (month) => {
+    calendar.innerHTML = leaveCalendarMarkup(startInput.value, month, endInput.value);
+    calendar.hidden = false;
   };
 
-  button.addEventListener("click", () => {
-    calendar.hidden = !calendar.hidden;
-    calendar.dataset.rangeStep = "start";
-    if (!calendar.hidden) refresh();
-  });
+  for (const button of buttons) {
+    button.addEventListener("click", () => {
+      const input = form.elements[button.dataset.openLeaveCalendar];
+      if (activeInput === input && !calendar.hidden) {
+        calendar.hidden = true;
+        return;
+      }
+      activeInput = input;
+      showMonth(input.value);
+    });
+  }
 
   calendar.addEventListener("click", (event) => {
     const target = event.target instanceof Element ? event.target : null;
@@ -1625,36 +1663,25 @@ function setupLeaveCalendar(form) {
 
     const monthButton = target.closest("[data-calendar-month]");
     if (monthButton) {
-      calendar.dataset.month = monthButton.dataset.calendarMonth;
-      refresh();
+      showMonth(monthButton.dataset.calendarMonth);
       return;
     }
 
     const dayButton = target.closest("[data-calendar-date]");
     if (!dayButton || dayButton.disabled) return;
     const selectedDate = dayButton.dataset.calendarDate;
-    if (calendar.dataset.rangeStep !== "end") {
-      startInput.value = selectedDate;
-      endInput.value = selectedDate;
-      calendar.dataset.month = selectedDate;
-      calendar.dataset.rangeStep = "end";
-      refresh();
+    if (activeInput === endInput && selectedDate < startInput.value) {
+      toast("End date cannot be before start date.");
       return;
     }
-
-    if (selectedDate < startInput.value) {
-      endInput.value = startInput.value;
-      startInput.value = selectedDate;
-    } else {
-      endInput.value = selectedDate;
+    activeInput.value = selectedDate;
+    if (startInput.value > endInput.value) endInput.value = startInput.value;
+    for (const button of buttons) {
+      button.textContent = formatLeaveDateDisplay(form.elements[button.dataset.openLeaveCalendar].value);
     }
-    calendar.dataset.month = selectedDate;
-    calendar.dataset.rangeStep = "start";
     calendar.hidden = true;
-    refresh();
+    updateLeaveDurationRule(form);
   });
-
-  refresh();
 }
 
 function setupCorrectionCalendar(form) {
@@ -1700,18 +1727,6 @@ function validateLeaveRange(startDate, endDate, duration) {
 
 function leaveDurationForDate(date, duration) {
   return leaveDateDayOfWeek(date) === 6 ? "half_day" : duration;
-}
-
-function syncLeaveDateRange(form, changedInput) {
-  const startInput = form.querySelector('input[name="startDate"]');
-  const endInput = form.querySelector('input[name="endDate"]');
-  if (!startInput || !endInput || !changedInput) return;
-  if (startInput.value <= endInput.value) return;
-  if (changedInput.name === "startDate") {
-    endInput.value = startInput.value;
-  } else {
-    startInput.value = endInput.value;
-  }
 }
 
 function leaveDatesInRange(startDate, endDate) {
@@ -1841,11 +1856,6 @@ function formatLeaveDateDisplay(value) {
     month: "short",
     year: "numeric",
   });
-}
-
-function formatLeaveRangeDisplay(startDate, endDate) {
-  if (!startDate || !endDate || startDate === endDate) return formatLeaveDateDisplay(startDate || endDate);
-  return `${formatLeaveDateDisplay(startDate)} to ${formatLeaveDateDisplay(endDate)}`;
 }
 
 function adminCorrectionCard(correction) {
@@ -2608,6 +2618,9 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+window.addEventListener("online", refreshEmployeeAppVersion);
+window.addEventListener("pageshow", refreshEmployeeAppVersion);
+document.addEventListener("resume", refreshEmployeeAppVersion);
 setInterval(refreshEmployeeAppVersion, APP_VERSION_CHECK_MS);
 refreshEmployeeAppVersion();
 
