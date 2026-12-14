@@ -2,6 +2,23 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+test("clock-out without clock-in stays incomplete until the missing time is approved", async () => {
+  const [clock, admin, script] = await Promise.all([
+    readFile(new URL("../app/api/attendance/clock/route.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/api/admin/live/route.ts", import.meta.url), "utf8"),
+    readFile(new URL("../script.js", import.meta.url), "utf8"),
+  ]);
+  assert.doesNotMatch(clock, /Clock in is required before clock out/);
+  assert.match(clock, /let status = "pending_review";\s+if \(existing\.clock_in_at && !clockInClearedByAdmin\)/);
+  assert.match(clock, /existing\.work_date,\s+existing\.clock_in_at,\s+timestamp,/);
+  assert.equal(clock.match(/WHERE NOT EXISTS \(SELECT 1 FROM attendance/g)?.length, 2);
+  assert.match(clock, /AND clock_out_at IS NULL AND clock_in_at IS \?/);
+  assert.match(admin, /SET late_minutes = \?, status = 'late'.*AND clock_in_at IS NOT NULL/);
+  assert.match(script, /disabled>CLOCK IN\/OUT<\/button>/);
+  assert.match(script, /You have already clocked out for this work date\./);
+  assert.match(script, /if \(!pendingScanAction && !clockInFlight\) window\.location\.replace/);
+});
+
 test("approved corrections update attendance and highlight changed times", async () => {
   const [script, employeeRoute, employeeSummaryRoute, adminRoute, adminHtml, css, clockRoute, reconciliation] = await Promise.all([
     readFile(new URL("../script.js", import.meta.url), "utf8"),
@@ -80,7 +97,7 @@ test("approved corrections update attendance and highlight changed times", async
   assert.match(clockRoute, /CASE WHEN COALESCE\(f\.has_clock_out_override, 0\) = 1 THEN f\.override_clock_out_at ELSE q\.clock_out_at END AS clock_out_at/);
   assert.match(clockRoute, /action: "clock_in_existing"/);
   assert.match(clockRoute, /findQrAttendanceForDate/);
-  assert.match(clockRoute, /Attendance already completed for today/);
+  assert.match(clockRoute, /You have already clocked out for this work date\./);
   assert.doesNotMatch(clockRoute, /findLastCompletedSession/);
   assert.doesNotMatch(clockRoute, /calculateBreakReturnLateMinutes/);
   assert.doesNotMatch(clockRoute, /Clock out is required before the next clock in/);

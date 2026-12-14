@@ -1133,7 +1133,7 @@ async function applyHalfDayLeaveAttendanceRule(db: D1Database, requestId: string
   if (!latest) return;
 
   await db
-    .prepare("UPDATE attendance SET late_minutes = ?, status = 'late', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+    .prepare("UPDATE attendance SET late_minutes = ?, status = 'late', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND clock_in_at IS NOT NULL")
     .bind(Math.max(Number(latest.late_minutes || 0), shortMinutes), latest.id)
     .run();
 }

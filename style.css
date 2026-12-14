@@ -324,6 +324,12 @@ h3 {
   background: #ef2f32;
 }
 
+.clock-primary.secondary:disabled {
+  background: #e5e7eb;
+  color: #60656d;
+  cursor: default;
+}
+
 .metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

@@ -7,7 +7,7 @@ const EMPLOYEE_TOKEN_COOKIE = "warehouseEmployeeToken";
 const EMPLOYEE_TOKEN_EXPIRY_COOKIE = "warehouseEmployeeTokenExpiry";
 const EMPLOYEE_LOGIN_DB = "warehouse-employee-login";
 const EMPLOYEE_LOGIN_STORE = "tokens";
-const APP_VERSION = "20261214-clock-leave";
+const APP_VERSION = "20261214-clock-out";
 const APP_VERSION_CHECK_MS = 15000;
 const API_BASE = "https://jjpbbxdyjhtvgnscwwjk.supabase.co/functions/v1/warehouse-attendance";
 const WAREHOUSE = {
@@ -41,6 +41,9 @@ const defaultState = {
 let state = loadState();
 let pendingDeleteEmployeeId = null;
 let pendingScanAction = null;
+let pendingScanWorkDate = null;
+let clockInFlight = false;
+let clockRevision = 0;
 let qrScanController = null;
 let liveRefreshInFlight = false;
 let liveRefreshQueued = false;
@@ -183,6 +186,14 @@ function shell(content, subtitle) {
   `;
 }
 
+function clockState(records) {
+  const today = malaysiaDateKey(new Date());
+  const openRecord = currentOpenRecord(records);
+  const closed = records.find((row) => row.clockOut && (row.date === today ||
+    (row.clockOutDate === today && isOpenRecordStillActive(row.date))));
+  return { openRecord, closed, workDate: closed?.date || openRecord?.date || today };
+}
+
 function clockHint(action, openRecord) {
   if (action === "in") return "Scan the warehouse QR to clock in.";
   return openRecord
@@ -216,7 +227,7 @@ function employeeScreen() {
   const correctionDateValue = correctionDateInMonth(historyDate, selectedEmployeeMonthKey);
   const monthLabel = currentMonthDate.toLocaleDateString("en-MY", { timeZone: "UTC", month: "long", year: "numeric" });
   const historyRecords = records.filter((row) => row.date === historyDate).sort(compareAttendanceLatest);
-  const openRecord = currentOpenRecord(records);
+  const { openRecord, closed } = clockState(records);
   const clockAction = pendingScanAction || (openRecord ? "out" : "in");
   const stats = {
     present: formatDayCount(calculatePresentDays(monthRecords, visibleCorrections)),
@@ -231,14 +242,16 @@ function employeeScreen() {
         <div class="heading"><div><p class="eyebrow">Official phone</p><h3>${escapeHtml(employee.name)}</h3></div><span class="badge">${employee.code}</span></div>
         <div class="scanner idle" id="scanner">
           <div class="qr-large">${"<i></i>".repeat(9)}</div>
-          <p id="gps-message">${escapeHtml(clockHint(clockAction, openRecord))}</p>
+          <p id="gps-message">${closed ? "You have already clocked out for this work date." : escapeHtml(clockHint(clockAction, openRecord))}</p>
         </div>
         <div class="clock-actions single">
-          <button class="clock-primary ${clockAction}" data-clock="${clockAction}">${clockAction === "in" ? "CLOCK IN" : "CLOCK OUT"}</button>
+          ${closed
+            ? `<button class="clock-primary secondary" disabled>CLOCK IN/OUT</button>`
+            : `<button class="clock-primary ${clockAction}" data-clock="${clockAction}">${clockAction === "in" ? "CLOCK IN" : "CLOCK OUT"}</button>`}
         </div>
-        <select class="attendance-action" aria-label="Attendance action" data-attendance-action>
-          <option value="in"${clockAction === "in" ? " selected" : ""}>Clock In</option>
-          <option value="out"${clockAction === "out" ? " selected" : ""}>Clock Out</option>
+        <select class="attendance-action" aria-label="Attendance action"${closed ? " disabled" : ""} data-attendance-action>
+          <option value="in"${openRecord || closed ? " disabled" : ""}${!closed && clockAction === "in" ? " selected" : ""}>Clock In</option>
+          <option value="out"${closed ? " disabled" : ""}${closed || clockAction === "out" ? " selected" : ""}>Clock Out</option>
         </select>
       </section>
       <section class="employee-metrics">
@@ -401,8 +414,10 @@ async function loadEmployeeLive(force = false, renderWhenChanged = false) {
     return;
   }
   liveRefreshInFlight = true;
+  const revision = clockRevision;
   try {
     const result = await liveApi(`/api/employee/summary?refresh=${Date.now()}`, { method: "GET" });
+    if (revision !== clockRevision) return;
     const employee = result.employee;
     state.currentUser = {
       role: "employee",
@@ -418,7 +433,7 @@ async function loadEmployeeLive(force = false, renderWhenChanged = false) {
     state.leaveRequests = (result.leaveRequests || []).map(mapLiveLeaveRequest);
     state.reportRemarks = (result.reportRemarks || []).map(mapLiveReportRemark);
     saveState();
-    if (renderWhenChanged && employeeLiveRevision() !== renderedEmployeeLiveRevision) render();
+    if (!pendingScanAction && !clockInFlight && renderWhenChanged && employeeLiveRevision() !== renderedEmployeeLiveRevision) render();
   } catch (error) {
     if (error.status === 401 || error.status === 403 || error.status === 404) {
       clearEmployeeSession(error.message || "Employee account was deleted by HR.");
@@ -438,6 +453,7 @@ async function loadEmployeeLive(force = false, renderWhenChanged = false) {
 
 function employeeLiveRevision() {
   return JSON.stringify({
+    clockWorkDate: clockState(state.attendance).workDate,
     currentUser: state.currentUser,
     attendance: state.attendance,
     corrections: state.corrections,
@@ -447,7 +463,7 @@ function employeeLiveRevision() {
 }
 
 async function refreshEmployeeAppVersion() {
-  if (versionCheckInFlight) return;
+  if (versionCheckInFlight || pendingScanAction || clockInFlight) return;
   versionCheckInFlight = true;
   try {
     const versionUrl = new URL("app-version.json", window.location.href);
@@ -467,7 +483,7 @@ async function refreshEmployeeAppVersion() {
       nextUrl.searchParams.set("appVersion", latest.version);
       nextUrl.searchParams.delete("appRetry");
     }
-    window.location.replace(nextUrl.href);
+    if (!pendingScanAction && !clockInFlight) window.location.replace(nextUrl.href);
   } catch {
     // The live data refresh continues if the static version check is unavailable.
   } finally {
@@ -564,6 +580,8 @@ function mapLiveAttendance(row) {
     breakTime: formatLiveTime(row.break_at),
     resumeTime: formatLiveTime(row.resume_at),
     clockOut: formatLiveTime(row.clock_out_at),
+    clockOutDate: Number.isFinite(parseLiveTimestamp(row.clock_out_at))
+      ? malaysiaDateKey(new Date(parseLiveTimestamp(row.clock_out_at))) : "",
     workingMinutes: Number(row.total_minutes || 0),
     lateMinutes: Number(row.late_minutes || 0),
     earlyLeaveMinutes: Number(row.early_leave_minutes || 0),
@@ -658,7 +676,8 @@ function bindEmployee() {
     const action = event.target.value;
     const button = document.querySelector("#clock [data-clock]");
     const message = document.querySelector("#gps-message");
-    const openRecord = currentOpenRecord(state.attendance);
+    const { openRecord, closed } = clockState(state.attendance);
+    if (!button || closed || clockInFlight || (openRecord && action === "in")) return;
     if (message.textContent === clockHint(button.dataset.clock, openRecord)) {
       message.textContent = clockHint(action, openRecord);
     }
@@ -960,6 +979,9 @@ function bindShell() {
 }
 
 function openQrScanner(action) {
+  const { openRecord, closed, workDate } = clockState(state.attendance);
+  if (clockInFlight || pendingScanAction || closed || (openRecord && action === "in")) return;
+  pendingScanWorkDate = workDate;
   pendingScanAction = action;
   render();
 }
@@ -971,16 +993,26 @@ function closeQrScanner() {
 }
 
 async function completeQrScan(qr) {
+  if (clockInFlight || !pendingScanAction) return;
   const action = pendingScanAction;
   const token = String(qr || "").trim();
   stopQrScanner();
   pendingScanAction = null;
   document.querySelector(".scan-modal")?.closest(".modal-backdrop")?.remove();
-  if (!action || !token) {
+  const { closed, openRecord, workDate } = clockState(state.attendance);
+  if (!token || closed || (openRecord && action === "in") || workDate !== pendingScanWorkDate) {
     render();
     return;
   }
-  await clock(action, token);
+  clockInFlight = true;
+  const controls = document.querySelectorAll("#clock [data-clock], [data-attendance-action]");
+  controls.forEach((control) => { control.disabled = true; });
+  try {
+    await clock(action, token, workDate);
+  } finally {
+    clockInFlight = false;
+    controls.forEach((control) => { control.disabled = false; });
+  }
 }
 
 function updateSelectedEmployeeHistory(date) {
@@ -1228,7 +1260,7 @@ function stopQrScanner() {
   qrScanController = null;
 }
 
-async function clock(action, qr) {
+async function clock(action, qr, workDate) {
   const scanner = document.querySelector("#scanner");
   const message = document.querySelector("#gps-message");
   scanner.className = "scanner";
@@ -1264,6 +1296,7 @@ async function clock(action, qr) {
       body: JSON.stringify({
         employeeId: state.currentUser.employeeId,
         action: action === "in" ? "clock_in" : "clock_out",
+        workDate,
         qrToken: WAREHOUSE.qr,
         deviceFingerprint: getDeviceFingerprint(),
         deviceModel: browserDeviceLabel(),
@@ -1274,12 +1307,27 @@ async function clock(action, qr) {
     message.textContent = result.action === "clock_in_existing"
       ? `Already clocked in. GPS ${Math.round(result.accuracy)}m accuracy, ${Math.round(result.distance)}m from warehouse.`
       : `Attendance accepted. GPS ${Math.round(result.accuracy)}m accuracy, ${Math.round(result.distance)}m from warehouse.`;
-    await loadEmployeeLive(true);
-    await wait(900);
+    // Keep the server-confirmed punch even if the following summary request is delayed.
+    clockRevision += 1;
+    const date = result.workDate || workDate;
+    const row = state.attendance.find((record) => record.date === date) || { date };
+    if (action === "out") {
+      row.clockOut = formatLiveTime(result.timestamp);
+      row.clockOutDate = malaysiaDateKey(new Date(result.timestamp));
+    } else {
+      row.clockIn = formatLiveTime(result.clockInAt || result.timestamp);
+    }
+    if (!state.attendance.includes(row)) state.attendance.unshift(row);
+    saveState();
     render();
+    await loadEmployeeLive(true, true);
   } catch (error) {
     scanner.className = "scanner rejected";
     message.textContent = error.message || "Unable to save attendance.";
+    if (error.status === 409) {
+      await loadEmployeeLive(true);
+      render();
+    }
   }
 }
 
@@ -1305,7 +1353,7 @@ function monthCalendar(records, leaveRequests, corrections, selectedDate, monthD
   for (let day = 1; day <= daysInMonth; day += 1) {
     const date = `${monthKey}-${String(day).padStart(2, "0")}`;
     const dayRecords = records.filter((row) => row.date === date);
-    const leave = calendarLeaveForDate(leaveRequests, date);
+    const leave = dayRecords.some((row) => !row.clockIn && row.clockOut) ? null : calendarLeaveForDate(leaveRequests, date);
     const summary = leave || calendarRecordSummary(dayRecords, date, today, corrections, employeeReportRemarkForDate(reportRemarks, date));
     const isToday = date === today;
     const classes = ["month-day", summary.tone, isToday ? "today" : "", date === selectedDate ? "selected" : ""].filter(Boolean).join(" ");
@@ -1971,7 +2019,7 @@ function startLocationWatch() {
     (position) => {
       saveGpsSample(position);
       const message = document.querySelector("#gps-message");
-      if (message && !pendingScanAction) {
+      if (message && !pendingScanAction && !clockInFlight && document.querySelector("#clock [data-clock]")) {
         const sample = latestGpsSamples[latestGpsSamples.length - 1];
         message.textContent = gpsReadyMessage(sample);
       }
