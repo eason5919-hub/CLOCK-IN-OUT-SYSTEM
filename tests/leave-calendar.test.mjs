@@ -108,9 +108,8 @@ test("employee month dashboard can show current and previous month only", async 
   }
   assert.match(script, /nextUrl\.searchParams\.get\("appVersion"\) === latest\.version/);
   assert.match(indexHtml, /unpkg\.com\/jsqr@1\.4\.0\/dist\/jsQR\.js/);
-  assert.match(script, /deviceFingerprint: getRegistrationDeviceFingerprint\(code\)/);
-  assert.match(script, /String\(employeeCode \|\| ""\)\.trim\(\)\.toUpperCase\(\) !== "N006"/);
-  assert.match(script, /phone-n006-/);
+  assert.match(script, /deviceFingerprint: getDeviceFingerprint\(\)/);
+  assert.doesNotMatch(n006Html, /__N006_DEVICE_FINGERPRINT__|window\.getDeviceFingerprint/);
   assert.match(script, /const N006_GPS_WAIT_MS = 15000/);
   assert.match(script, /isN006CurrentUser\(\) \? N006_GPS_WAIT_MS : DEFAULT_GPS_WAIT_MS/);
   assert.match(script, /completeQrScan\(MANUAL_QR_CODE\)/);

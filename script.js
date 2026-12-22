@@ -1,13 +1,14 @@
 const STORAGE_KEY = "warehouse-attendance-static-v2";
 const DEVICE_KEY = "warehouse-device-fingerprint";
 const DEVICE_COOKIE = "warehouseDeviceFingerprint";
+const LEGACY_BINDING_KEY = "warehouseBoundLegacyDevice";
 const EMPLOYEE_TOKEN_KEY = "warehouse-live-employee-token";
 const EMPLOYEE_TOKEN_EXPIRY_KEY = "warehouse-live-employee-token-expiry";
 const EMPLOYEE_TOKEN_COOKIE = "warehouseEmployeeToken";
 const EMPLOYEE_TOKEN_EXPIRY_COOKIE = "warehouseEmployeeTokenExpiry";
 const EMPLOYEE_LOGIN_DB = "warehouse-employee-login";
 const EMPLOYEE_LOGIN_STORE = "tokens";
-const APP_VERSION = "20261214-clock-out";
+const APP_VERSION = "20261222-browser-id";
 const APP_VERSION_CHECK_MS = 15000;
 const API_BASE = "https://jjpbbxdyjhtvgnscwwjk.supabase.co/functions/v1/warehouse-attendance";
 const WAREHOUSE = {
@@ -382,7 +383,7 @@ function bindLogin() {
           employeeCode: code,
           fullName: name,
           phone,
-          deviceFingerprint: getRegistrationDeviceFingerprint(code),
+          deviceFingerprint: getDeviceFingerprint(),
           deviceModel: browserDeviceLabel(),
         }),
       }, false);
@@ -2213,40 +2214,31 @@ function leaveTypeLabel(value) {
 }
 
 function getDeviceFingerprint() {
-  const existing =
+  let fingerprint =
     localStorage.getItem(DEVICE_KEY) ||
     sessionStorage.getItem(DEVICE_KEY) ||
-    getCookie(DEVICE_COOKIE);
-  if (existing) {
-    localStorage.setItem(DEVICE_KEY, existing);
-    sessionStorage.setItem(DEVICE_KEY, existing);
-    setCookie(DEVICE_COOKIE, existing, 3650);
-    return existing;
+    getCookie(DEVICE_COOKIE) ||
+    getCookie(DEVICE_KEY); // Older alternate entry page used the storage key as its cookie name.
+
+  // Old builds saved a hardware-derived ID even on a failed first login.
+  // Keep a previously signed-in browser bound across session expiry.
+  if (/^device-[0-9a-f]{8}$/i.test(fingerprint)) {
+    if (employeeToken() || state.currentUser?.role === "employee") {
+      localStorage.setItem(LEGACY_BINDING_KEY, fingerprint);
+      setCookie(LEGACY_BINDING_KEY, fingerprint, 3650);
+    } else if (localStorage.getItem(LEGACY_BINDING_KEY) !== fingerprint && getCookie(LEGACY_BINDING_KEY) !== fingerprint) {
+      fingerprint = "";
+    }
   }
-  const fingerprint = stableBrowserFingerprint();
+  if (!fingerprint) {
+    const id = globalThis.crypto.randomUUID?.() ??
+      Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+    fingerprint = `phone-${id}`;
+  }
   localStorage.setItem(DEVICE_KEY, fingerprint);
   sessionStorage.setItem(DEVICE_KEY, fingerprint);
   setCookie(DEVICE_COOKIE, fingerprint, 3650);
   return fingerprint;
-}
-
-function getRegistrationDeviceFingerprint(employeeCode) {
-  if (String(employeeCode || "").trim().toUpperCase() !== "N006") return getDeviceFingerprint();
-  const prefix = "phone-n006-";
-  const existing =
-    localStorage.getItem(DEVICE_KEY) ||
-    sessionStorage.getItem(DEVICE_KEY) ||
-    getCookie(DEVICE_COOKIE);
-  const fingerprint = existing && existing.startsWith(prefix) ? existing : createN006DeviceFingerprint(prefix);
-  localStorage.setItem(DEVICE_KEY, fingerprint);
-  sessionStorage.setItem(DEVICE_KEY, fingerprint);
-  setCookie(DEVICE_COOKIE, fingerprint, 3650);
-  return fingerprint;
-}
-
-function createN006DeviceFingerprint(prefix) {
-  if (globalThis.crypto?.randomUUID) return `${prefix}${globalThis.crypto.randomUUID()}`;
-  return `${prefix}${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
 async function sha256Hex(value) {
@@ -2257,30 +2249,6 @@ async function sha256Hex(value) {
 
 function browserDeviceLabel() {
   return navigator.userAgentData?.platform || navigator.platform || "Mobile browser";
-}
-
-function stableBrowserFingerprint() {
-  const source = [
-    navigator.userAgent || "",
-    navigator.platform || "",
-    navigator.language || "",
-    Intl.DateTimeFormat().resolvedOptions().timeZone || "",
-    screen.width,
-    screen.height,
-    screen.colorDepth,
-    navigator.hardwareConcurrency || "",
-    navigator.maxTouchPoints || "",
-  ].join("|");
-  return `device-${simpleHash(source)}`;
-}
-
-function simpleHash(value) {
-  let hash = 2166136261;
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 function calculateOvertime(clockOut, scheduledEnd, threshold) {
@@ -2676,6 +2644,7 @@ async function bootEmployeeApp() {
   if (!employeeToken()) {
     await restoreEmployeeTokenIndexedDb().catch(() => false);
   }
+  if (state.currentUser?.role === "employee") getDeviceFingerprint();
   if (employeeToken()) {
     document.querySelector("#app").innerHTML = loadingScreen();
     await loadEmployeeLive(true);
