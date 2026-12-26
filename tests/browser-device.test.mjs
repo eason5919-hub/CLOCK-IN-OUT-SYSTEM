@@ -42,6 +42,75 @@ function browser(cryptoApi = crypto, overrides = {}) {
   return { ...context, cookies };
 }
 
+function loginBrowser(records, overrides = {}) {
+  const db = {
+    close() {},
+    transaction() {
+      const tx = { objectStore: () => ({
+        get: name => ({ result: records.get(name) }),
+        put: (value, name) => records.set(name, value),
+        delete: name => records.delete(name),
+      }) };
+      queueMicrotask(() => tx.oncomplete());
+      return tx;
+    },
+  };
+  const indexedDB = { open() {
+    const request = { result: db };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  } };
+  return browser(crypto, { indexedDB, window: { indexedDB, addEventListener() {} }, ...overrides });
+}
+
+test("reopening with only IndexedDB keeps the registered browser even after session expiry", async () => {
+  const records = new Map();
+  const phone = loginBrowser(records);
+  const id = phone.getDeviceFingerprint();
+  phone.saveEmployeeToken("session", "2099-01-01");
+  await new Promise(resolve => setImmediate(resolve));
+  const nextDay = loginBrowser(records);
+  assert.equal(await nextDay.restoreEmployeeTokenIndexedDb(), true);
+  assert.equal(nextDay.getDeviceFingerprint(), id);
+  assert.equal(nextDay.employeeToken(), "session");
+  await nextDay.clearEmployeeTokenIndexedDb();
+  const expired = loginBrowser(records);
+  assert.equal(await expired.restoreEmployeeTokenIndexedDb(), false);
+  assert.equal(expired.employeeToken(), "");
+  assert.equal(expired.getDeviceFingerprint(), id);
+  assert.notEqual(loginBrowser(new Map()).getDeviceFingerprint(), id);
+});
+
+test("a verified existing login gets a backup and conflicting browser IDs are never replaced", async () => {
+  const records = new Map();
+  const phone = loginBrowser(records, { fetch: async () => Response.json({ employee: {id: "existing"} }) });
+  phone.localStorage.setItem(key, legacy);
+  phone.localStorage.setItem(tokenKey, "valid");
+  await phone.loadEmployeeLive();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(records.get("device"), legacy);
+  const reopened = loginBrowser(records);
+  reopened.localStorage.setItem(tokenKey, "valid");
+  await reopened.restoreEmployeeTokenIndexedDb();
+  assert.equal(reopened.getDeviceFingerprint(), legacy);
+  const different = loginBrowser(records);
+  const id = different.getDeviceFingerprint();
+  assert.equal(await different.restoreEmployeeTokenIndexedDb(), false);
+  assert.equal(different.employeeToken(), "");
+  assert.equal(different.getDeviceFingerprint(), id);
+});
+
+test("a delayed refresh rejection cannot erase a newer login", async () => {
+  let respond;
+  const phone = browser(crypto, { fetch: () => new Promise(resolve => { respond = resolve; }) });
+  phone.saveEmployeeToken("old", "");
+  const refresh = phone.loadEmployeeLive();
+  phone.saveEmployeeToken("new", "");
+  respond(Response.json({error: "Employee login is required."}, {status: 401}));
+  await refresh;
+  assert.equal(phone.employeeToken(), "new");
+});
+
 test("identical phones get distinct persistent IDs, including browsers without randomUUID", () => {
   for (const api of [crypto, { getRandomValues: crypto.getRandomValues.bind(crypto) }]) {
     const phone = browser(api);

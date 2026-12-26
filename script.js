@@ -8,7 +8,7 @@ const EMPLOYEE_TOKEN_COOKIE = "warehouseEmployeeToken";
 const EMPLOYEE_TOKEN_EXPIRY_COOKIE = "warehouseEmployeeTokenExpiry";
 const EMPLOYEE_LOGIN_DB = "warehouse-employee-login";
 const EMPLOYEE_LOGIN_STORE = "tokens";
-const APP_VERSION = "20261222-browser-id";
+const APP_VERSION = "20261224-phone-recovery";
 const APP_VERSION_CHECK_MS = 15000;
 const API_BASE = "https://jjpbbxdyjhtvgnscwwjk.supabase.co/functions/v1/warehouse-attendance";
 const WAREHOUSE = {
@@ -47,6 +47,8 @@ let clockInFlight = false;
 let clockRevision = 0;
 let qrScanController = null;
 let liveRefreshInFlight = false;
+let backedUpLogin = "";
+let restoringLogin = false;
 let liveRefreshQueued = false;
 let liveRefreshRenderQueued = false;
 let renderedEmployeeLiveRevision = "";
@@ -407,8 +409,10 @@ function bindLogin() {
 }
 
 async function loadEmployeeLive(force = false, renderWhenChanged = false) {
+  if (restoringLogin) return;
   if (optimisticLeaveSubmitInFlight && !force) return;
-  if (!employeeToken()) return;
+  const login = employeeToken();
+  if (!login) return;
   if (liveRefreshInFlight) {
     if (force) liveRefreshQueued = true;
     if (renderWhenChanged) liveRefreshRenderQueued = true;
@@ -418,8 +422,12 @@ async function loadEmployeeLive(force = false, renderWhenChanged = false) {
   const revision = clockRevision;
   try {
     const result = await liveApi(`/api/employee/summary?refresh=${Date.now()}`, { method: "GET" });
-    if (revision !== clockRevision) return;
+    if (revision !== clockRevision || employeeToken() !== login) return;
     const employee = result.employee;
+    // Upgrade existing sessions only after the server accepts this browser.
+    if (backedUpLogin !== login) {
+      saveEmployeeToken(login, localStorage.getItem(EMPLOYEE_TOKEN_EXPIRY_KEY) || getCookie(EMPLOYEE_TOKEN_EXPIRY_COOKIE));
+    }
     state.currentUser = {
       role: "employee",
       employeeId: employee.id,
@@ -436,6 +444,7 @@ async function loadEmployeeLive(force = false, renderWhenChanged = false) {
     saveState();
     if (!pendingScanAction && !clockInFlight && renderWhenChanged && employeeLiveRevision() !== renderedEmployeeLiveRevision) render();
   } catch (error) {
+    if (employeeToken() !== login) return;
     if (error.status === 401 || error.status === 403 || error.status === 404) {
       clearEmployeeSession(error.message || "Employee account was deleted by HR.");
     } else {
@@ -532,7 +541,8 @@ function saveEmployeeToken(token, expiresAt) {
   sessionStorage.setItem(EMPLOYEE_TOKEN_EXPIRY_KEY, expiresAt || "");
   setCookie(EMPLOYEE_TOKEN_COOKIE, token, 3650);
   setCookie(EMPLOYEE_TOKEN_EXPIRY_COOKIE, expiresAt || "", 3650);
-  saveEmployeeTokenIndexedDb(token, expiresAt || "").catch(() => {});
+  backedUpLogin = token;
+  saveEmployeeTokenIndexedDb(token, expiresAt || "", getDeviceFingerprint()).catch(() => {});
 }
 
 function employeeToken() {
@@ -2213,12 +2223,15 @@ function leaveTypeLabel(value) {
   return statusLabel(value);
 }
 
-function getDeviceFingerprint() {
-  let fingerprint =
-    localStorage.getItem(DEVICE_KEY) ||
+function storedDeviceFingerprint() {
+  return localStorage.getItem(DEVICE_KEY) ||
     sessionStorage.getItem(DEVICE_KEY) ||
     getCookie(DEVICE_COOKIE) ||
     getCookie(DEVICE_KEY); // Older alternate entry page used the storage key as its cookie name.
+}
+
+function getDeviceFingerprint() {
+  let fingerprint = storedDeviceFingerprint();
 
   // Old builds saved a hardware-derived ID even on a failed first login.
   // Keep a previously signed-in browser bound across session expiry.
@@ -2578,11 +2591,14 @@ function openEmployeeLoginDb() {
   });
 }
 
-async function saveEmployeeTokenIndexedDb(token, expiresAt) {
+async function saveEmployeeTokenIndexedDb(token, expiresAt, fingerprint) {
   const db = await openEmployeeLoginDb();
   await new Promise((resolve, reject) => {
     const tx = db.transaction(EMPLOYEE_LOGIN_STORE, "readwrite");
-    tx.objectStore(EMPLOYEE_LOGIN_STORE).put({ token, expiresAt }, "employee");
+    const store = tx.objectStore(EMPLOYEE_LOGIN_STORE);
+    store.put({ token, expiresAt }, "employee");
+    // A session may expire while this browser is still the registered phone.
+    store.put(fingerprint, "device");
     tx.oncomplete = resolve;
     tx.onerror = () => reject(tx.error);
   });
@@ -2591,14 +2607,25 @@ async function saveEmployeeTokenIndexedDb(token, expiresAt) {
 
 async function restoreEmployeeTokenIndexedDb() {
   const db = await openEmployeeLoginDb();
-  const record = await new Promise((resolve, reject) => {
+  const [record, device] = await new Promise((resolve, reject) => {
     const tx = db.transaction(EMPLOYEE_LOGIN_STORE, "readonly");
-    const request = tx.objectStore(EMPLOYEE_LOGIN_STORE).get("employee");
-    request.onsuccess = () => resolve(request.result || null);
-    request.onerror = () => reject(request.error);
+    const store = tx.objectStore(EMPLOYEE_LOGIN_STORE);
+    const login = store.get("employee");
+    const phone = store.get("device");
+    tx.oncomplete = () => resolve([login.result, phone.result]);
+    tx.onabort = () => reject(tx.error);
   });
   db.close();
-  if (!record?.token) return false;
+  const current = storedDeviceFingerprint();
+  const token = employeeToken();
+  if (device && current && current !== device) return false;
+  if (token && record?.token && token !== record.token) return false;
+  if (!current && device) {
+    localStorage.setItem(DEVICE_KEY, device);
+    if (/^device-[0-9a-f]{8}$/i.test(device)) localStorage.setItem(LEGACY_BINDING_KEY, device);
+    getDeviceFingerprint();
+  }
+  if (token || !record?.token || !storedDeviceFingerprint()) return false;
   saveEmployeeToken(record.token, record.expiresAt || "");
   return true;
 }
@@ -2641,8 +2668,13 @@ setInterval(refreshEmployeeAppVersion, APP_VERSION_CHECK_MS);
 refreshEmployeeAppVersion();
 
 async function bootEmployeeApp() {
-  if (!employeeToken()) {
-    await restoreEmployeeTokenIndexedDb().catch(() => false);
+  if (!employeeToken() || !storedDeviceFingerprint()) {
+    restoringLogin = true;
+    try {
+      await restoreEmployeeTokenIndexedDb().catch(() => false);
+    } finally {
+      restoringLogin = false;
+    }
   }
   if (state.currentUser?.role === "employee") getDeviceFingerprint();
   if (employeeToken()) {
