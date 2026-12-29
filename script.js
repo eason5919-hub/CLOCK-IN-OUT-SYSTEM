@@ -8,7 +8,7 @@ const EMPLOYEE_TOKEN_COOKIE = "warehouseEmployeeToken";
 const EMPLOYEE_TOKEN_EXPIRY_COOKIE = "warehouseEmployeeTokenExpiry";
 const EMPLOYEE_LOGIN_DB = "warehouse-employee-login";
 const EMPLOYEE_LOGIN_STORE = "tokens";
-const APP_VERSION = "20261224-phone-recovery";
+const APP_VERSION = "20261229-yearly-leave";
 const APP_VERSION_CHECK_MS = 15000;
 const API_BASE = "https://jjpbbxdyjhtvgnscwwjk.supabase.co/functions/v1/warehouse-attendance";
 const WAREHOUSE = {
@@ -214,8 +214,6 @@ function employeeScreen() {
   const leaveMoreButton = leaveRequests.length > 5
     ? `<button class="secondary" type="button" data-toggle-employee-leave>${showAllEmployeeLeaveRequests ? "Show less" : "View more"}</button>`
     : "";
-  const leaveRemainingDays = Number(state.currentUser.leaveRemainingDays || 0);
-  const leaveRemaining = formatLeaveDays(leaveRemainingDays);
   const leaveDefaultDate = defaultLeaveDate();
   selectedEmployeeMonthKey = normalizedEmployeeMonthKey(selectedEmployeeMonthKey);
   const currentMonthDate = monthDateFromKey(selectedEmployeeMonthKey);
@@ -292,7 +290,7 @@ function employeeScreen() {
       </section>
       <section class="panel" id="leave">
         <div class="heading">
-          <div><p class="eyebrow">Apply Annual Leave/MC</p><h3>Annual leave remaining: <span class="${leaveRemainingDays < 0 ? "negative-leave" : ""}">${leaveRemaining}</span></h3></div>
+          <div><p class="eyebrow">Apply Annual Leave/MC</p><div id="leave-balances" aria-live="polite"></div></div>
         </div>
         <form class="form" id="leave-form">
           <label>Type<select name="leaveType"><option value="leave">Annual Leave</option><option value="mc">MC</option></select></label>
@@ -433,6 +431,9 @@ async function loadEmployeeLive(force = false, renderWhenChanged = false) {
       employeeId: employee.id,
       name: employee.full_name,
       label: employee.employee_code,
+      leaveYears: employee.leave_years,
+      leaveDefaultDays: employee.leave_default_days,
+      leaveBalanceYear: employee.leave_balance_year,
       leaveEntitlementDays: Number(employee.leave_entitlement_days || 0),
       leaveTakenDays: Number(employee.leave_taken_days || 0),
       leaveRemainingDays: Number(employee.leave_remaining_days || 0),
@@ -442,7 +443,7 @@ async function loadEmployeeLive(force = false, renderWhenChanged = false) {
     state.leaveRequests = (result.leaveRequests || []).map(mapLiveLeaveRequest);
     state.reportRemarks = (result.reportRemarks || []).map(mapLiveReportRemark);
     saveState();
-    if (!pendingScanAction && !clockInFlight && renderWhenChanged && employeeLiveRevision() !== renderedEmployeeLiveRevision) render();
+    if (!pendingScanAction && !clockInFlight && renderWhenChanged && employeeLiveRevision() !== renderedEmployeeLiveRevision) refreshKeepingLeaveDraft();
   } catch (error) {
     if (employeeToken() !== login) return;
     if (error.status === 401 || error.status === 403 || error.status === 404) {
@@ -910,7 +911,10 @@ function bindEmployee() {
     }
   });
   const leaveForm = document.querySelector("#leave-form");
-  if (leaveForm) setupLeaveCalendar(leaveForm);
+  if (leaveForm) {
+    setupLeaveCalendar(leaveForm);
+    leaveForm.addEventListener("input", () => leaveForm.dataset.dirty = "yes");
+  }
   leaveForm?.querySelector('select[name="duration"]')?.addEventListener("change", () => updateLeaveDurationRule(leaveForm));
   if (leaveForm) updateLeaveDurationRule(leaveForm);
 }
@@ -1670,6 +1674,43 @@ function openWhatsAppMessage(phone, message) {
   window.open(`https://wa.me/${phone}?text=${encodeURIComponent(message)}`, "_blank", "noopener");
 }
 
+function refreshKeepingLeaveDraft() {
+  const previous = document.getElementById("leave-form");
+  const draft = previous?.dataset.dirty === "yes" ? new FormData(previous) : null;
+  render();
+  const form = document.getElementById("leave-form");
+  if (!draft || !form) return;
+  for (const [name,value] of draft) {
+    if (form.elements[name]) form.elements[name].value = value;
+  }
+  form.dataset.dirty = "yes";
+  for (const button of form.querySelectorAll("[data-open-leave-calendar]")) {
+    button.textContent = formatLeaveDateDisplay(form.elements[button.dataset.openLeaveCalendar].value);
+  }
+  updateLeaveDurationRule(form);
+}
+
+function showLeaveYears(dates) {
+  const target = document.getElementById("leave-balances");
+  if (!target) return;
+  const person = state.currentUser;
+  if (!person?.leaveYears || person.leaveDefaultDays == null) {
+    target.textContent = "Yearly balances unavailable. Refresh when connected.";
+    return;
+  }
+  const years = new Set(dates.map(date => date.slice(0,4)));
+  if (!years.size) years.add(malaysiaDateKey(new Date()).slice(0,4));
+  target.innerHTML = [...years].map(year => {
+    const entry = person.leaveYears[year] ?? {
+      entitlement: person.leaveDefaultDays, taken: 0, remaining: person.leaveDefaultDays, mc: 0
+    };
+    return `<div data-leave-year="${escapeHtml(year)}">
+      <h3>${escapeHtml(year)} annual leave remaining: <span class="${entry.remaining < 0 ? "negative-leave" : ""}">${formatLeaveDays(entry.remaining)}</span></h3>
+      <small>Allowance ${formatLeaveDays(entry.entitlement)} · Taken ${formatLeaveDays(entry.taken)} · MC ${formatLeaveDays(entry.mc)}</small>
+    </div>`;
+  }).join("");
+}
+
 function updateLeaveDurationRule(form) {
   const startInput = form.querySelector('input[name="startDate"]');
   const endInput = form.querySelector('input[name="endDate"]');
@@ -1678,6 +1719,7 @@ function updateLeaveDurationRule(form) {
   if (!startInput || !endInput || !durationSelect || !rule) return;
 
   const dates = leaveDatesInRange(startInput.value, endInput.value);
+  showLeaveYears(dates);
   const fullDayOption = durationSelect.querySelector('option[value="full_day"]');
   const hasSaturday = dates.some((date) => leaveDateDayOfWeek(date) === 6);
   const allSaturday = dates.length > 0 && dates.every((date) => leaveDateDayOfWeek(date) === 6);
@@ -1733,6 +1775,7 @@ function setupLeaveCalendar(form) {
       toast("End date cannot be before start date.");
       return;
     }
+    form.dataset.dirty = "yes";
     activeInput.value = selectedDate;
     if (startInput.value > endInput.value) endInput.value = startInput.value;
     for (const button of buttons) {
